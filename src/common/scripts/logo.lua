@@ -67,6 +67,8 @@ end
 
 -- 与 mpv osc.lua 保持一致
 local function set_osd(res_x, res_y, text, z)
+    res_x = math.floor(res_x)
+    res_y = math.floor(res_y)
     if osd.res_x == res_x and
        osd.res_y == res_y and
        osd.data == text then

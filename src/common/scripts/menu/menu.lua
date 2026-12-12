@@ -1733,67 +1733,65 @@ render = function()
     end
 end
 
-
-local saved_modernz_visibility = nil
 local saved_osd_level = nil
+local osc_state_saved = false
+local last_modernz_visibility = nil
 
 local function set_osc_visibility(enable)
     local script_id = mp.get_script_name()
 
     if enable then
-        -- 恢复 ModernZ OSC
-        if saved_modernz_visibility ~= nil then
-            pcall(mp.commandv,
-                'script-message-to', 'modernz',
-                'osc-visibility', saved_modernz_visibility, 'yes')
-            saved_modernz_visibility = nil
+        if not osc_state_saved then
+            -- 兜底：确保 ModernZ 不停留在 never
+            local mz = mp.get_property_native('user-data/osc/visibility')
+            if mz == 'never' and last_modernz_visibility and last_modernz_visibility ~= 'never' then
+                pcall(mp.commandv, 'script-message-to', 'modernz',
+                    'osc-visibility', last_modernz_visibility, 'yes')
+            end
+            return
         end
+        osc_state_saved = false
 
-        -- 恢复 uosc 元素
-        pcall(mp.commandv,
-            'script-message-to', 'uosc',
+        local restore = last_modernz_visibility
+        if restore == nil or restore == 'never' then restore = 'auto' end
+        pcall(mp.commandv, 'script-message-to', 'modernz',
+            'osc-visibility', restore, 'yes')
+
+        pcall(mp.commandv, 'script-message-to', 'uosc',
             'disable-elements', script_id, '')
 
-        -- 恢复原生 OSC
-        pcall(mp.commandv,
-            'script-message-to', 'osc',
+        pcall(mp.commandv, 'script-message-to', 'osc',
             'osc-visibility', 'auto')
 
-        -- 立即恢复 OSD Level，确保后续命令能够显示 OSD
         if saved_osd_level ~= nil then
             local level = saved_osd_level
             saved_osd_level = nil
-
-            if mp.get_property_native('osd-level') == 0 then
+            if mp.get_property_native('osd-level') ~= level then
                 mp.set_property_native('osd-level', level)
             end
         end
-
         return
     end
 
-    -- 隐藏菜单期间的 OSC
+    if osc_state_saved then return end
+    osc_state_saved = true
+
     local mz = mp.get_property_native('user-data/osc/visibility')
-
-    if mz ~= nil then
-        saved_modernz_visibility = mz
-
-        pcall(mp.commandv,
-            'script-message-to', 'modernz',
-            'osc-visibility', 'never', 'yes')
+    if mz ~= nil and mz ~= 'never' then
+        last_modernz_visibility = mz
     end
 
-    pcall(mp.commandv,
-        'script-message-to', 'uosc',
+    pcall(mp.commandv, 'script-message-to', 'modernz',
+        'osc-visibility', 'never', 'yes')
+    pcall(mp.commandv, 'script-message-to', 'uosc',
         'disable-elements', script_id, 'timeline,controls')
+    pcall(mp.commandv, 'script-message', 'osc-visibility', 'never')
 
-    pcall(mp.commandv,
-        'script-message', 'osc-visibility', 'never')
-
-    -- 保存并隐藏 OSD Level
     if saved_osd_level == nil then
         saved_osd_level = mp.get_property_native('osd-level')
-        mp.set_property_native('osd-level', 0)
+        if saved_osd_level ~= nil then
+            mp.set_property_native('osd-level', 0)
+        end
     end
 end
 

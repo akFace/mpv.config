@@ -2216,7 +2216,9 @@ end
 local function set_volume(slider_pos)
     local volume = slider_pos
     if user_opts.volume_control_type == "logarithmic" then
-        volume = slider_pos^2 / 100
+        local volume_max = mp.get_property_number("volume-max", 100)
+        if not volume_max or volume_max <= 0 then volume_max = 100 end
+        volume = slider_pos^2 / volume_max
     end
     return math.floor(volume)
 end
@@ -2649,6 +2651,11 @@ local function draw_seekbar_progress(element, elem_ass)
     local xp = get_slider_ele_pos_for(element, pos)
     local slider_lo = element.layout.slider
     local elem_geo = element.layout.geometry
+    -- Slider handles are inset from the track edges. At the maximum value,
+    -- extend the filled portion to the physical end of the track.
+    if pos >= element.slider.max.value then
+        xp = elem_geo.w
+    end
     local radius = slider_lo.radius
 
     if slider_lo.nibbles_style == "gap" and element.name == "seekbar" then
@@ -3258,9 +3265,13 @@ local function menu_items(kind, arg)
     end
     if kind == "audio" or kind == "sub" then
         title = kind == "audio" and locale.audio or locale.subtitles
+        -- one tick, on the track mpv is playing (for subtitles, the primary one): the
+        -- tracks' own "selected" flags can name more than one (a secondary subtitle
+        -- counts as selected too)
+        local current = mp.get_property_native("current-tracks/" .. kind)
+        local current_id = current and current.id
         if kind == "sub" then
-            local sid = mp.get_property("sid")
-            items[#items + 1] = {label = locale.off, active = sid == "no" or sid == nil or sid == "",
+            items[#items + 1] = {label = locale.off, active = current_id == nil,
                                  action = function() mp.commandv("set", "sid", "no") end}
         end
         for _, t in ipairs(mp.get_property_native("track-list") or {}) do
@@ -3273,8 +3284,7 @@ local function menu_items(kind, arg)
                 if kind == "audio" then meta[#meta + 1] = channel_name(t["demux-channel-count"]) end
                 if t.forced then meta[#meta + 1] = locale.forced end
                 if t.external then meta[#meta + 1] = locale.external end
-                local active = t.selected
-                if kind == "sub" and t["main-selection"] ~= nil then active = t.selected and t["main-selection"] == 0 end
+                local active = current_id ~= nil and t.id == current_id
                 local id = t.id
                 items[#items + 1] = {label = label, meta = table.concat(meta, " · "), active = active,
                     sep = kind == "sub" and #items == 1,
@@ -3286,6 +3296,9 @@ local function menu_items(kind, arg)
         local entries = mp.get_property_native("playlist") or {}
         local one_dir = dir ~= nil
         local cwd = mp.get_property("working-directory", "")
+        -- the entry mpv is on: while the next one loads, "current" and "playing" name
+        -- different entries, and ticking either would show two
+        local pos = mp.get_property_number("playlist-pos", -1)
         for i, entry in ipairs(entries) do
             local name = entry.title
             if not name or name == "" then
@@ -3299,7 +3312,7 @@ local function menu_items(kind, arg)
             end
             local file = entry.filename and not entry.filename:find("^%a[%w+.-]*://")
                 and utils.join_path(cwd, entry.filename) or nil
-            local active = entry.current or entry.playing
+            local active = (i - 1) == pos
             -- beside thumbnails, the playing one says so instead of numbers and a check
             local meta = tostring(i)
             if with_covers and file then meta = active and locale.playing or nil end
@@ -3615,6 +3628,40 @@ open_menu = function(kind, anchor_name, opts)
     menu.scroll = opts.scroll or math.max(0, math.min(#items - rows, active - math.ceil(rows / 2)))
     state.showtime = mp.get_time()
     request_tick()
+end
+
+-- an open menu's ticks follow mpv: when the track, speed, chapter, playlist entry,
+-- ... it shows changes (from the menu, a key or another script), the tick moves at
+-- once instead of staying on the old row until the menu is opened again. Lists read
+-- from folders on disk are left alone.
+local live_kinds = {audio = true, sub = true, chapter = true, speed = true, ["audio-device"] = true,
+                    playlist = true, more = true, context = true}
+local function menu_sync_ticks()
+    if not menu or not live_kinds[menu.kind] then return end
+    -- a playlist of one file is the folder list
+    if menu.kind == "playlist" and (state.playlist_count or 0) <= 1 then return end
+    local _, items = menu_items(menu.kind, menu.arg)
+    if #items ~= #menu.items then return end  -- the list itself changed: leave it be
+    local changed = false
+    for i, item in ipairs(items) do
+        local old = menu.items[i]
+        if (old.active and true or false) ~= (item.active and true or false) then
+            old.active = item.active
+            changed = true
+        end
+        -- beside thumbnails "Playing" stands in for the tick; the right-click menu's rows
+        -- name the current track and speed
+        local meta = (item.meta and item.meta ~= "") and esc(item.meta) or nil
+        if old.meta ~= meta then
+            old.meta = meta
+            changed = true
+        end
+    end
+    if changed then request_tick() end
+end
+for _, prop in ipairs({"current-tracks/audio", "current-tracks/sub", "speed", "chapter", "playlist-pos",
+                       "audio-device", "loop-file"}) do
+    mp.observe_property(prop, "native", menu_sync_ticks)
 end
 
 -- a label that fits the row, shortened with an ellipsis when it doesn't
@@ -6031,7 +6078,8 @@ local function osc_init()
     ne.slider.seekRangesF = function() return nil end
     ne.slider.posF = function ()
         if user_opts.volume_control_type ~= "logarithmic" then return state.volume end
-        return state.volume and math.sqrt(state.volume * 100) or 0
+        -- Keep the logarithmic mapping in the same 0..volume_max range as the slider.
+        return state.volume and math.sqrt(state.volume * volume_max) or 0
     end
     ne.eventresponder["mouse_move"] = function (element)
         local pos = get_slider_value(element)
