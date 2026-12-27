@@ -32,7 +32,7 @@ const INPUT_CONFIGS = [
   {
     suffix: "en",
     file: "input_en.conf",
-    mpvConf: `script-opts=logo-language="en",modernz-language=en,uosc-languages=en`,
+    mpvConf: `script-opts=logo-language="en",modernz-language=en,uosc-languages=en,modernz-info_button=no,modernz-screenshot_button=yes`,
   },
   // 按需继续添加，例如：
   // {

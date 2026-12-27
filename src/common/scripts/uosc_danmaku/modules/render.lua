@@ -8,6 +8,16 @@ local time_pos_observer_active = false
 local overlay_low = mp.create_osd_overlay('ass-events')
 local overlay_high = mp.create_osd_overlay('ass-events')
 
+function danmaku_geometry()
+    local height, size = 1080, tonumber(options.fontsize) or 50
+    if osd_height > 0 and osd_width / osd_height > 1920 / height then
+        local ratio = osd_width / osd_height
+        height = 1920 / ratio
+        size = size - ratio * 2
+    end
+    return height, math.max(1, math.floor(size))
+end
+
 local function realtime_position_text(event, pos, displayarea)
     if not event.move then
         local _, current_y = unpack(event.pos)
@@ -58,15 +68,14 @@ function render(pos_arg)
     end
 
     local fontname = options.fontname
-    local fontsize = options.fontsize
     local opacity = tonumber(options.opacity)
     local alpha = string.format("%02X", (1 - (opacity or 0)) * 255)
 
-    local width, height = 1920, 1080
-    local ratio = osd_width / osd_height
-    if width / height < ratio then
-        height = width / ratio
-        fontsize = options.fontsize - ratio * 2
+    local width = 1920
+    local height, fontsize = danmaku_geometry()
+    if COMMENTS.layout_font and (COMMENTS.layout_font ~= fontsize or
+            COMMENTS.visible_height ~= math.floor(height * options.displayarea)) then
+        convert_danmaku_to_ass_events(true)
     end
 
     local ass_events_low = {}
@@ -101,7 +110,16 @@ function render(pos_arg)
             end
 
             -- 构建 ASS 字符串
-            local ass_text = text and (ass_prefix .. text)
+            local event_font_prefix = ""
+            if event.font_size then
+                local configured_size = tonumber(options.fontsize) or fontsize
+                local adjusted_size = event.font_size
+                if not (COMMENTS.layout_font and event.style == "R2L") then
+                    adjusted_size = math.max(1, math.floor(event.font_size + fontsize - configured_size))
+                end
+                event_font_prefix = string.format("{\\fs%d}", adjusted_size)
+            end
+            local ass_text = text and (ass_prefix .. event_font_prefix .. text)
             if ass_text then
                 if event.layer == nil or tonumber(event.layer) == 0 then
                     table.insert(ass_events_low, ass_text)
@@ -212,7 +230,7 @@ function show_message(text, time)
     message_timer.timeout = time or 3
     message_timer:kill()
     message_overlay:remove()
-    local message = string.format("{\\an%d\\pos(%d,%d)}%s", options.message_anlignment,
+    local message = string.format("{\\an%d\\pos(%d,%d)}%s", options.message_alignment,
        options.message_x, options.message_y, text)
     local width, height = 1920, 1080
     local ratio = osd_width / osd_height
@@ -251,7 +269,6 @@ mp.register_event('playback-restart', function(event)
 end)
 
 mp.add_hook("on_unload", 50, function()
-    COMMENTS, DELAY = nil, 0
     stop_time_observer()
     overlay_low:remove()
     overlay_high:remove()
@@ -274,6 +291,8 @@ mp.add_hook("on_unload", 50, function()
         end
     end
 
+    FALLBACK_TRIGGER, COMMENTS, DELAY = false, nil, 0
     DANMAKU = {sources = {}, count = 1}
     mp.set_property_native(DANMAKU_COUNT, 0)
+    mp.set_property_bool(HAS_DANMAKU, false)
 end)

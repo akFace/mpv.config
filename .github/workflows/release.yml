@@ -63,31 +63,60 @@ jobs:
             # 生成 Markdown 链接格式: [短哈希](完整Commit链接)
             commit_link="[${short_hash}](https://github.com/${GITHUB_REPOSITORY}/commit/${full_hash})"
 
-            # 检查是否是 PR 合并
+            # 检查是否是 PR 合并（用原始 subject 判断，PR 号在末尾）
             if [[ "$subject" =~ \(#([0-9]+)\)$ ]]; then
               PR_NUM="${BASH_REMATCH[1]}"
               CLEAN_TITLE=$(echo "$subject" | sed -E 's/ \(#[0-9]+\)$//')
-              
+
               # 对于 PR，直接用 GitHub API 获取最准确的作者用户名
               PR_AUTHOR=$(gh pr view "$PR_NUM" --json author --jq .author.login 2>/dev/null || echo "$author")
-              
-              if [ "$SHOW_AUTHOR" = "true" ]; then
-                COMMITS+="- ${CLEAN_TITLE} by @${PR_AUTHOR} in #${PR_NUM}\n"
-              else
-                COMMITS+="- ${CLEAN_TITLE} in #${PR_NUM}\n"
+
+              # 提取前缀（如 "fix:"、"feat:"），没有则前缀为空
+              PREFIX=""
+              if [[ "$CLEAN_TITLE" =~ ^([a-zA-Z]+:[[:space:]]*) ]]; then
+                PREFIX="${BASH_REMATCH[1]}"
               fi
+
+              # 按 | 切分标题，逐条输出（无 | 时数组只有一项，原样输出）
+              IFS='|' read -ra TITLE_PARTS <<< "$CLEAN_TITLE"
+              for part in "${TITLE_PARTS[@]}"; do
+                part=$(echo "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+                if [ -z "$part" ]; then continue; fi
+                # 第一段本身已含前缀，后续段补上前缀
+                if [ -n "$PREFIX" ] && [[ "$part" != ${PREFIX}* ]]; then
+                  part="${PREFIX}${part}"
+                fi
+                if [ "$SHOW_AUTHOR" = "true" ]; then
+                  COMMITS+="- ${part} by @${PR_AUTHOR} in #${PR_NUM}\n"
+                else
+                  COMMITS+="- ${part} in #${PR_NUM}\n"
+                fi
+              done
             else
-              # 对于普通 commit，我们不用 "author" 变量，避免各种奇怪的符号
-              # 用 git 自带的方式安全提取
+              # 普通 commit：安全提取作者
               CLEAN_AUTHOR=$(git log -1 --format="%an" "$full_hash" | tr -d '\r\n')
-              # 如果含有非法字符或空格，可以视情况处理，这里我们用最干净的方式
-              # GitHub 的推送用户名通常和邮箱、committer 是一致的
-              
-              if [ "$SHOW_AUTHOR" = "true" ]; then
-                COMMITS+="- ${subject} by @${CLEAN_AUTHOR} in (${commit_link})\n"
-              else
-                COMMITS+="- ${subject} (${commit_link})\n"
+
+              # 提取前缀（如 "fix:"、"feat:"），没有则前缀为空
+              PREFIX=""
+              if [[ "$subject" =~ ^([a-zA-Z]+:[[:space:]]*) ]]; then
+                PREFIX="${BASH_REMATCH[1]}"
               fi
+
+              # 按 | 切分标题，逐条输出（无 | 时数组只有一项，原样输出）
+              IFS='|' read -ra TITLE_PARTS <<< "$subject"
+              for part in "${TITLE_PARTS[@]}"; do
+                part=$(echo "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+                if [ -z "$part" ]; then continue; fi
+                # 第一段本身已含前缀，后续段补上前缀
+                if [ -n "$PREFIX" ] && [[ "$part" != ${PREFIX}* ]]; then
+                  part="${PREFIX}${part}"
+                fi
+                if [ "$SHOW_AUTHOR" = "true" ]; then
+                  COMMITS+="- ${part} by @${CLEAN_AUTHOR} in (${commit_link})\n"
+                else
+                  COMMITS+="- ${part} (${commit_link})\n"
+                fi
+              done
             fi
           done <<< "$RAW_LOGS"
 
@@ -100,14 +129,14 @@ jobs:
           ### UI主题皮肤包含：\`modernz\`、\`modern_glass\` 和 \`uosc\` + 多种菜单风格
 
           - 如何自定义配置 mpv.conf 与快捷键/菜单 input.conf，在更新版本时直接覆盖不受影响？ 📢 [查看文档](https://mpvconfig.github.io/docs/custom.html)
-          - 推荐： 油猴脚本 ⇢ [使用 mpv 播放网页中的视频](https://github.com/akFace/play-with-mpv)
+          - 推荐： 油猴脚本 ⇢ [使用 mpv 播放网页中的视频](https://github.com/akFace/play-with-mpv) 可直接用mpv播放B站、YouTube等视频网站
           - 📔 [Docs Guide](https://mpvconfig.github.io/docs/en)  | 🛠 [详细使用教程](https://mpvconfig.github.io/docs/install.html) | 🚀 [更新教程](https://mpvconfig.github.io/docs/update.html) | 🍭 [超分滤镜说明指南](https://mpvconfig.github.io/docs/shaders.html) | ⌨ [常用快捷键](https://mpvconfig.github.io/docs/shortcuts.html) | 🎨 [界面设置](https://mpvconfig.github.io/docs/conf.html) | 🎯 [主题效果预览](https://mpvconfig.github.io/docs/preview.html)
 
           > [!TIP]
-          >
+          > - Note：\`UIName_language.zip\` , To check out docs, visit [Installation Guide](https://mpvconfig.github.io/docs/en/install.html)
+          > - 文件说明：\`UI主题名称_语言.zip\`，**简体中文版建议下载 \`_zh.zip\` 后缀版本**。 \`modern_glass\` 是模拟液态玻璃UI比较吃性能，建议在性能较好的设备上使用。
+          > - 不想折腾教程的 ⇢ [下载懒人整合安装包解压直接用，所有功能一致](https://mpvconfig.github.io/docs/download)
           > - 请选择喜欢的某一套下载，每一个压缩包都已包含所有配置文件，解压放到配置文件夹下，重启播放器即可
-          > - Note: \`UIName_language.zip\` 前缀为UI主题名称，后缀为不同的语言，**中文版建议下载 \`_zh.zip\` 后缀版本**。 \`modern_glass\` 是模拟液态玻璃UI比较吃性能，建议在性能较好的设备上使用。
-          > - 不想折腾教程的 ⇢ [懒人整合安装包解压直接用，所有功能一致](https://mpvconfig.github.io/docs/download)
 
           ---
 

@@ -584,7 +584,12 @@ local function menu_glass_update()
         end
 
         -- 画面旋转90、180、270度时会出现镜像显示问题
-        local rotation = mp.get_property_number('video-rotate', 0) % 360
+        -- 优先读取视频自身的旋转元数据
+        local rotation = mp.get_property_number(
+            'video-params/rotate',
+            mp.get_property_number('video-rotate', 0)
+        ) % 360
+
         local flip_x = rotation == 90 or rotation == 180
         local flip_y = rotation == 180 or rotation == 270
 
