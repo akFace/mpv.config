@@ -85,7 +85,7 @@ jobs:
             [[ "$subject" =~ ^(Merge\ pull\ request|Merge\ branch) ]] && continue
 
             # 正确生成 Markdown Commit 链接，不添加多余反斜杠
-            COMMIT_LINK="[${short_hash}](https://github.com/${GITHUB_REPOSITORY}/commit/${full_hash})"
+            COMMIT_LINK="([${short_hash}](https://github.com/${GITHUB_REPOSITORY}/commit/${full_hash}))"
 
             if [[ "$subject" =~ $PR_REGEX ]]; then
               PR_NUM="${BASH_REMATCH[1]}"
@@ -127,9 +127,9 @@ jobs:
                   part="${PREFIX}${part}"
                 fi
                 if [ "$SHOW_AUTHOR" = "true" ]; then
-                  COMMITS+="- ${part} by @${author} (${COMMIT_LINK})"$'\n'
+                  COMMITS+="- ${part} by @${author} ${COMMIT_LINK}"$'\n'
                 else
-                  COMMITS+="- ${part} (${COMMIT_LINK})"$'\n'
+                  COMMITS+="- ${part} ${COMMIT_LINK}"$'\n'
                 fi
               done
             fi
