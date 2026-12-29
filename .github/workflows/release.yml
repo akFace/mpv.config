@@ -1,13 +1,11 @@
 name: Auto Build and Release
 
-# 纯手动触发
 on:
   workflow_dispatch:
 
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
-
     permissions:
       contents: write
       pull-requests: read
@@ -25,116 +23,132 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
+          set -euo pipefail
 
-          # 1. 获取最新 Tag
+          # 获取最新 Tag
           LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
           if [ -z "$LAST_TAG" ]; then
             LAST_TAG="v1.0.0"
+            BASE_TAG=""
+          else
+            BASE_TAG="$LAST_TAG"
           fi
-          echo "Last Tag: $LAST_TAG"
 
-          # 2. 自动递增版本号 (Patch + 1)
-          VERSION_NUM=${LAST_TAG#v}
-          MAJOR_MINOR=${VERSION_NUM%.*}
-          PATCH=${VERSION_NUM##*.}
-          NEW_PATCH=$((PATCH + 1))
-          NEW_TAG="v${MAJOR_MINOR}.${NEW_PATCH}"
-          echo "New Tag: $NEW_TAG"
+          # 自动递增 Patch
+          VERSION_NUM="${LAST_TAG#v}"
+          VERSION_REGEX='^([0-9]+)\.([0-9]+)\.([0-9]+)$'
+          if [[ ! "$VERSION_NUM" =~ $VERSION_REGEX ]]; then
+            echo "错误：Tag 格式不正确：$LAST_TAG"
+            exit 1
+          fi
+
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          NEW_TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+
+          if git rev-parse -q --verify "refs/tags/$NEW_TAG" >/dev/null; then
+            echo "错误：Tag 已存在：$NEW_TAG"
+            exit 1
+          fi
+
           echo "NEW_TAG=$NEW_TAG" >> "$GITHUB_OUTPUT"
+          echo "New Tag: $NEW_TAG"
 
-          # 3. 判断是否有多位贡献者 (>= 2人)
-          UNIQUE_AUTHORS=$(git log "$LAST_TAG"..HEAD --pretty=format:"%an" | sort -u)
-          AUTHOR_COUNT=$(echo "$UNIQUE_AUTHORS" | grep -v '^$' | wc -l | tr -d ' ')
+          # 设置 Git 日志范围
+          if [ -n "$BASE_TAG" ]; then
+            LOG_RANGE="${BASE_TAG}..HEAD"
+          else
+            LOG_RANGE="HEAD"
+          fi
+
+          # 判断贡献者数量
+          UNIQUE_AUTHORS=$(git log "$LOG_RANGE" --pretty=format:"%an" | sort -u || true)
+          AUTHOR_COUNT=$(printf '%s\n' "$UNIQUE_AUTHORS" | grep -cve '^$' || true)
           SHOW_AUTHOR=false
           if [ "$AUTHOR_COUNT" -ge 2 ]; then
             SHOW_AUTHOR=true
           fi
-          echo "是否有多个贡献者: $SHOW_AUTHOR ($AUTHOR_COUNT 人)"
+          echo "多个贡献者: $SHOW_AUTHOR ($AUTHOR_COUNT 人)"
 
-          # 4. 提取并格式化日志
-          RAW_LOGS=$(git log "$LAST_TAG"..HEAD --pretty=format:"%h|%H|%an|%s" -- . ':(exclude)README.md' ':(exclude)README_en.md' || true)
-
+          # 提取 Commit 日志
           COMMITS=""
-          while IFS='|' read -r short_hash full_hash author subject; do
-            if [ -z "$subject" ]; then continue; fi
-            if echo "$subject" | grep -q -E "^(Merge pull request|Merge branch)"; then continue; fi
+          PR_REGEX='\(#([0-9]+)\)$'
+          PREFIX_REGEX='^([a-zA-Z]+:[[:space:]]*)'
 
-            # 生成 Markdown 链接格式: [短哈希](完整Commit链接)
-            commit_link="[${short_hash}](https://github.com/${GITHUB_REPOSITORY}/commit/${full_hash})"
+          while IFS= read -r -d '' short_hash &&
+                IFS= read -r -d '' full_hash &&
+                IFS= read -r -d '' author &&
+                IFS= read -r -d '' subject; do
 
-            # 检查是否是 PR 合并（用原始 subject 判断，PR 号在末尾）
-            if [[ "$subject" =~ \(#([0-9]+)\)$ ]]; then
+            [ -z "$subject" ] && continue
+            [[ "$subject" =~ ^(Merge\ pull\ request|Merge\ branch) ]] && continue
+
+            COMMIT_LINK="[${short_hash}](https://github.com/${GITHUB_REPOSITORY}/commit/${full_hash})"
+
+            if [[ "$subject" =~ $PR_REGEX ]]; then
               PR_NUM="${BASH_REMATCH[1]}"
-              CLEAN_TITLE=$(echo "$subject" | sed -E 's/ \(#[0-9]+\)$//')
+              CLEAN_TITLE=$(printf '%s' "$subject" | sed -E 's/ \(#[0-9]+\)$//')
+              PR_AUTHOR=$(gh pr view "$PR_NUM" --json author --jq '.author.login' 2>/dev/null || true)
+              [ -z "$PR_AUTHOR" ] || [ "$PR_AUTHOR" = "null" ] && PR_AUTHOR="$author"
 
-              # 对于 PR，直接用 GitHub API 获取最准确的作者用户名
-              PR_AUTHOR=$(gh pr view "$PR_NUM" --json author --jq .author.login 2>/dev/null || echo "$author")
-
-              # 提取前缀（如 "fix:"、"feat:"），没有则前缀为空
               PREFIX=""
-              if [[ "$CLEAN_TITLE" =~ ^([a-zA-Z]+:[[:space:]]*) ]]; then
+              if [[ "$CLEAN_TITLE" =~ $PREFIX_REGEX ]]; then
                 PREFIX="${BASH_REMATCH[1]}"
               fi
 
-              # 按 | 切分标题，逐条输出（无 | 时数组只有一项，原样输出）
               IFS='|' read -ra TITLE_PARTS <<< "$CLEAN_TITLE"
               for part in "${TITLE_PARTS[@]}"; do
-                part=$(echo "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
-                if [ -z "$part" ]; then continue; fi
-                # 第一段本身已含前缀，后续段补上前缀
-                if [ -n "$PREFIX" ] && [[ "$part" != ${PREFIX}* ]]; then
+                part=$(printf '%s' "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+                [ -z "$part" ] && continue
+                if [ -n "$PREFIX" ] && [[ "$part" != "$PREFIX"* ]]; then
                   part="${PREFIX}${part}"
                 fi
                 if [ "$SHOW_AUTHOR" = "true" ]; then
-                  COMMITS+="- ${part} by @${PR_AUTHOR} in #${PR_NUM}\n"
+                  COMMITS+="- ${part} by @${PR_AUTHOR} in #${PR_NUM}"$'\n'
                 else
-                  COMMITS+="- ${part} in #${PR_NUM}\n"
+                  COMMITS+="- ${part} in #${PR_NUM}"$'\n'
                 fi
               done
             else
-              # 普通 commit：安全提取作者
-              CLEAN_AUTHOR=$(git log -1 --format="%an" "$full_hash" | tr -d '\r\n')
-
-              # 提取前缀（如 "fix:"、"feat:"），没有则前缀为空
               PREFIX=""
-              if [[ "$subject" =~ ^([a-zA-Z]+:[[:space:]]*) ]]; then
+              if [[ "$subject" =~ $PREFIX_REGEX ]]; then
                 PREFIX="${BASH_REMATCH[1]}"
               fi
 
-              # 按 | 切分标题，逐条输出（无 | 时数组只有一项，原样输出）
               IFS='|' read -ra TITLE_PARTS <<< "$subject"
               for part in "${TITLE_PARTS[@]}"; do
-                part=$(echo "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
-                if [ -z "$part" ]; then continue; fi
-                # 第一段本身已含前缀，后续段补上前缀
-                if [ -n "$PREFIX" ] && [[ "$part" != ${PREFIX}* ]]; then
+                part=$(printf '%s' "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+                [ -z "$part" ] && continue
+                if [ -n "$PREFIX" ] && [[ "$part" != "$PREFIX"* ]]; then
                   part="${PREFIX}${part}"
                 fi
                 if [ "$SHOW_AUTHOR" = "true" ]; then
-                  COMMITS+="- ${part} by @${CLEAN_AUTHOR} in (${commit_link})\n"
+                  COMMITS+="- ${part} by @${author} in (${COMMIT_LINK})"$'\n'
                 else
-                  COMMITS+="- ${part} (${commit_link})\n"
+                  COMMITS+="- ${part} (${COMMIT_LINK})"$'\n'
                 fi
               done
             fi
-          done <<< "$RAW_LOGS"
+          done < <(
+            git log "$LOG_RANGE" \
+              --pretty=format:'%h%x00%H%x00%an%x00%s%x00' \
+              -- . ':(exclude)README.md' ':(exclude)README_en.md'
+          )
 
-          if [ -z "$COMMITS" ]; then
-            COMMITS="- 自动更新配置与脚本"
-          fi
+          [ -n "$COMMITS" ] || COMMITS="- 自动更新配置与脚本"
 
-          # 5. 生成 Release 描述文本
-          cat > release_body.txt <<EOF
-          ### UI主题皮肤包含：\`modernz\`、\`modern_glass\` 和 \`uosc\` + 多种菜单风格
+          # 生成 Release 描述
+          cat > release_body.txt <<'EOF'
+          ### UI主题皮肤包含：`modernz`、`modern_glass` 和 `uosc` + 多种菜单风格
 
           - 如何自定义配置 mpv.conf 与快捷键/菜单 input.conf，在更新版本时直接覆盖不受影响？ 📢 [查看文档](https://mpvconfig.github.io/docs/custom.html)
-          - 推荐： 油猴脚本 ⇢ [使用 mpv 播放网页中的视频](https://github.com/akFace/play-with-mpv) 可直接用mpv播放B站、YouTube等视频网站
-          - 📔 [Docs Guide](https://mpvconfig.github.io/docs/en)  | 🛠 [详细使用教程](https://mpvconfig.github.io/docs/install.html) | 🚀 [更新教程](https://mpvconfig.github.io/docs/update.html) | 🍭 [超分滤镜说明指南](https://mpvconfig.github.io/docs/shaders.html) | ⌨ [常用快捷键](https://mpvconfig.github.io/docs/shortcuts.html) | 🎨 [界面设置](https://mpvconfig.github.io/docs/conf.html) | 🎯 [主题效果预览](https://mpvconfig.github.io/docs/preview.html)
+          - 推荐：油猴脚本 ⇢ [使用 mpv 播放网页中的视频](https://github.com/akFace/play-with-mpv) 可直接用mpv播放B站、YouTube等视频网站
+          - 📔 [Docs Guide](https://mpvconfig.github.io/docs/en) | 🛠 [详细使用教程](https://mpvconfig.github.io/docs/install.html) | 🚀 [更新教程](https://mpvconfig.github.io/docs/update.html) | 🍭 [超分滤镜说明指南](https://mpvconfig.github.io/docs/shaders.html) | ⌨ [常用快捷键](https://mpvconfig.github.io/docs/shortcuts.html) | 🎨 [界面设置](https://mpvconfig.github.io/docs/conf.html) | 🎯 [主题效果预览](https://mpvconfig.github.io/docs/preview.html)
 
           > [!TIP]
-          > - Note：\`UIName_language.zip\` , To check out docs, visit [Installation Guide](https://mpvconfig.github.io/docs/en/install.html)
-          > - 文件说明：\`UI主题名称_语言.zip\`，**简体中文版建议下载 \`_zh.zip\` 后缀版本**。 \`modern_glass\` 是模拟液态玻璃UI比较吃性能，建议在性能较好的设备上使用。
+          > - Note：`UIName_language.zip`，To check out docs, visit [Installation Guide](https://mpvconfig.github.io/docs/en/install.html)
+          > - 文件说明：`UI主题名称_语言.zip`，**简体中文版建议下载 `_zh.zip` 后缀版本**。`modern_glass` 是模拟液态玻璃UI比较吃性能，建议在性能较好的设备上使用。
           > - 不想折腾教程的 ⇢ [下载懒人整合安装包解压直接用，所有功能一致](https://mpvconfig.github.io/docs/download)
           > - 请选择喜欢的某一套下载，每一个压缩包都已包含所有配置文件，解压放到配置文件夹下，重启播放器即可
 
@@ -144,102 +158,115 @@ jobs:
 
           EOF
 
-          # 将处理好的提交记录追加到文件
-          echo -e "$COMMITS" >> release_body.txt
+          printf '%s\n' "$COMMITS" >> release_body.txt
+          printf '%s\n' "$COMMITS" > update_log_zh.txt
 
-          # 单独保存中文日志，供后续翻译
-          echo -e "$COMMITS" > update_log_zh.txt
-
-      # ---------- 翻译 Update log 为英文 ----------
+      # ---------- 翻译 Update log ----------
       - name: Translate Update Log to English
         id: translate_log
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           if [ ! -s update_log_zh.txt ]; then
-            echo "No update log to translate."
             : > update_log_en.txt
             exit 0
           fi
 
-          # 逐行翻译：保留 "- " 前缀与尾部 " by @xxx in #123" / commit 链接
           EN_LINES=""
+          AUTHOR_PR_SUFFIX='^(.*)([[:space:]]+by[[:space:]]+@[^[:space:]]+[[:space:]]+in[[:space:]]+(#[0-9]+|\(\[[^]]+\]\([^)]+\)\)))$'
+          COMMIT_SUFFIX='^(.*)([[:space:]]+\(\[[^]]+\]\([^)]+\)\))$'
+          PR_SUFFIX='^(.*)([[:space:]]+in[[:space:]]+#[0-9]+)$'
+          PREFIX_REGEX='^(-[[:space:]]+)(.*)$'
+
           while IFS= read -r line; do
             [ -z "$line" ] && continue
 
-            # 拆出前缀 "- "
-            if [[ "$line" =~ ^(-[[:space:]]+)(.*)$ ]]; then
+            PREFIX=""
+            if [[ "$line" =~ $PREFIX_REGEX ]]; then
               PREFIX="${BASH_REMATCH[1]}"
               BODY="${BASH_REMATCH[2]}"
             else
-              PREFIX=""
               BODY="$line"
             fi
 
-            # 拆出尾部元信息： " by @xxx in #123" / " ([hash](url))" / " by @xxx in ([hash](url))"
             SUFFIX=""
-            if [[ "$BODY" =~ ^(.*)([[:space:]]+by[[:space:]]+@[^[:space:]]+[[:space:]]+in[[:space:]]+(#[0-9]+|\(\[[^]]+\]\([^)]+\)\)))$ ]]; then
+            TITLE="$BODY"
+
+            if [[ "$BODY" =~ $AUTHOR_PR_SUFFIX ]]; then
               TITLE="${BASH_REMATCH[1]}"
               SUFFIX="${BASH_REMATCH[2]}"
-            elif [[ "$BODY" =~ ^(.*)([[:space:]]+\(\[[^]]+\]\([^)]+\)\))$ ]]; then
+            elif [[ "$BODY" =~ $COMMIT_SUFFIX ]]; then
               TITLE="${BASH_REMATCH[1]}"
               SUFFIX="${BASH_REMATCH[2]}"
-            elif [[ "$BODY" =~ ^(.*)([[:space:]]+in[[:space:]]+#[0-9]+)$ ]]; then
+            elif [[ "$BODY" =~ $PR_SUFFIX ]]; then
               TITLE="${BASH_REMATCH[1]}"
               SUFFIX="${BASH_REMATCH[2]}"
-            else
-              TITLE="$BODY"
             fi
 
-            # 调用翻译 API（Google 非官方端点，免费、无需 key）
-            TRANSLATED=$(curl -s -G "https://translate.googleapis.com/translate_a/single" \
-              --data-urlencode "client=gtx" \
-              --data-urlencode "sl=zh-CN" \
-              --data-urlencode "tl=en" \
-              --data-urlencode "dt=t" \
-              --data-urlencode "q=${TITLE}" \
-              | python3 -c "import sys,json; d=json.load(sys.stdin); print(''.join(x[0] for x in d[0]))" 2>/dev/null || echo "$TITLE")
+            TRANSLATED=$(
+              curl -fsS --retry 2 --retry-delay 2 -G \
+                "https://translate.googleapis.com/translate_a/single" \
+                --data-urlencode "client=gtx" \
+                --data-urlencode "sl=zh-CN" \
+                --data-urlencode "tl=en" \
+                --data-urlencode "dt=t" \
+                --data-urlencode "q=${TITLE}" |
+              python3 -c "import sys,json; d=json.load(sys.stdin); print(''.join(x[0] for x in d[0]))" \
+                2>/dev/null || true
+            )
 
-            # 翻译失败时退回原文
-            [ -z "$TRANSLATED" ] && TRANSLATED="$TITLE"
-
+            [ -n "$TRANSLATED" ] || TRANSLATED="$TITLE"
             EN_LINES+="${PREFIX}${TRANSLATED}${SUFFIX}"$'\n'
           done < update_log_zh.txt
 
-          echo -e "$EN_LINES" > update_log_en.txt
-          echo "Translated log:"
+          printf '%s' "$EN_LINES" > update_log_en.txt
           cat update_log_en.txt
 
-      # ---------- 追加英文版到 Release 描述 ----------
+      # ---------- 追加英文版 ----------
       - name: Append English Update Log
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
           if [ -s update_log_en.txt ]; then
             {
               echo ""
               echo "---"
               echo ""
+              echo "### Update log (English):"
+              echo ""
               cat update_log_en.txt
             } >> release_body.txt
           fi
 
-      # ---------- 设置 Node.js 环境 ----------
+      # ---------- Node.js ----------
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      # ---------- 安装依赖 ----------
       - name: Install Dependencies
         run: npm install
 
-      # ---------- 构建压缩包 ----------
+      # ---------- 构建 ZIP ----------
       - name: Build ZIP Archives with Node.js
         run: node build.js
         env:
           RELEASE_VERSION: ${{ steps.release_info.outputs.NEW_TAG }}
+
+      - name: Verify Build Archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d dist ]; then
+            echo "错误：dist 目录不存在！"
+            exit 1
+          fi
+          if ! find dist -maxdepth 1 -type f -name '*.zip' -print -quit | grep -q .; then
+            echo "错误：没有找到 ZIP 压缩包！"
+            exit 1
+          fi
+          ls -lh dist/*.zip
 
       # ---------- 创建 GitHub Release ----------
       - name: Create GitHub Release
@@ -253,7 +280,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # ---------- 发送 Discord 通知 ----------
+      # ---------- Discord 通知 ----------
       - name: Send Discord Notification
         if: success()
         env:
@@ -261,47 +288,62 @@ jobs:
           NEW_VERSION: ${{ steps.release_info.outputs.NEW_TAG }}
         shell: bash
         run: |
-          # 1. 提取纯净的日志内容（只取中文 Update log 段，排除英文段）
-          MSG_CONTENT=$(awk '/### Update log:/{flag=1} /### Update log \(English\):/{flag=0} flag' release_body.txt)
+          set -euo pipefail
 
-          # 2. 保留 by @作者，只去掉 in 后面的 commit 链接或 PR 编号
-          MSG_CONTENT=$(echo "$MSG_CONTENT" | sed -E \
-            -e 's/ in \(\[[a-zA-Z0-9]+\]\(https:\/\/[^)]+\)\)//g' \
-            -e 's/ in #[0-9]+//g' \
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "未设置 Discord Webhook，跳过通知。"
+            exit 0
+          fi
+
+          # 提取中文更新日志
+          MSG_CONTENT=$(awk '
+            /^### Update log:$/ { flag=1; next }
+            /^### Update log \(English\):$/ { flag=0 }
+            flag { print }
+          ' release_body.txt)
+
+          # 去除 Commit 链接和 PR 编号
+          MSG_CONTENT=$(printf '%s\n' "$MSG_CONTENT" | sed -E \
+            -e 's/ in \(\[[^]]+\]\(https:\/\/[^)]+\)\)$//' \
+            -e 's/ in #[0-9]+$//')
+
+          # 构造 JSON
+          JSON_PAYLOAD=$(python3 -c '
+          import json
+          import sys
+
+          version = sys.argv[1]
+          body = sys.argv[2]
+
+          content = (
+              f"🚀 **【新版本 / New Version!】：{version}**\n\n"
+              "⇢ [Release latest](https://github.com/akFace/mpv.config/releases/latest)\n\n"
+              f"{body}"
           )
 
-          # 3. 构造 Discord 专用的 JSON Payload
-          JSON_PAYLOAD=$(python3 -c "
-          import json, sys
-          version = sys.argv[1]
-          repo = sys.argv[2]
-          body = sys.argv[3]
-
-          content = f'''🚀 **【新版本 / New Version!】：{version}**
-
-          ⇢ [Release latest](https://github.com/akFace/mpv.config/releases/latest)
-
-          {body}'''
+          if len(content) > 2000:
+              content = content[:1980] + "\n\n...（内容已截断，请查看 Release 完整日志）"
 
           print(json.dumps({
-              'content': content,
-              'username': 'GitHub Bot',
-              'avatar_url': 'https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png',
-              'thread_name': f'🚀 新版本 / New Version {version}'
-          }))
-          " "$NEW_VERSION" "${{ github.repository }}" "$MSG_CONTENT")
+              "content": content,
+              "username": "GitHub Bot",
+              "avatar_url": "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png"
+          }, ensure_ascii=False))
+          ' "$NEW_VERSION" "$MSG_CONTENT")
 
-          # 4. 发送到 Discord
-          echo "正在发送到 Discord..."
-          RESPONSE=$(curl -s -X POST "$DISCORD_WEBHOOK_URL" \
+          # 发送 Discord
+          HTTP_CODE=$(curl -sS \
+            --max-time 30 \
+            -o discord_response.txt \
+            -w "%{http_code}" \
+            -X POST "$DISCORD_WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -d "$JSON_PAYLOAD")
 
-          # 5. 错误检查
-          if [ -z "$RESPONSE" ]; then
-            echo "✅ Discord 通知发送成功！"
+          if [[ "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+            echo "Discord 通知发送成功！HTTP $HTTP_CODE"
           else
-            echo "❌ Discord 通知发送失败，返回结果："
-            echo "$RESPONSE"
+            echo "Discord 通知发送失败！HTTP $HTTP_CODE"
+            cat discord_response.txt
             exit 1
           fi
