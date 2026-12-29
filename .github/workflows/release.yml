@@ -147,6 +147,84 @@ jobs:
           # 将处理好的提交记录追加到文件
           echo -e "$COMMITS" >> release_body.txt
 
+          # 单独保存中文日志，供后续翻译
+          echo -e "$COMMITS" > update_log_zh.txt
+
+      # ---------- 翻译 Update log 为英文 ----------
+      - name: Translate Update Log to English
+        id: translate_log
+        shell: bash
+        run: |
+          set -e
+
+          if [ ! -s update_log_zh.txt ]; then
+            echo "No update log to translate."
+            : > update_log_en.txt
+            exit 0
+          fi
+
+          # 逐行翻译：保留 "- " 前缀与尾部 " by @xxx in #123" / commit 链接
+          EN_LINES=""
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+
+            # 拆出前缀 "- "
+            if [[ "$line" =~ ^(-[[:space:]]+)(.*)$ ]]; then
+              PREFIX="${BASH_REMATCH[1]}"
+              BODY="${BASH_REMATCH[2]}"
+            else
+              PREFIX=""
+              BODY="$line"
+            fi
+
+            # 拆出尾部元信息： " by @xxx in #123" / " ([hash](url))" / " by @xxx in ([hash](url))"
+            SUFFIX=""
+            if [[ "$BODY" =~ ^(.*)([[:space:]]+by[[:space:]]+@[^[:space:]]+[[:space:]]+in[[:space:]]+(#[0-9]+|\(\[[^]]+\]\([^)]+\)\)))$ ]]; then
+              TITLE="${BASH_REMATCH[1]}"
+              SUFFIX="${BASH_REMATCH[2]}"
+            elif [[ "$BODY" =~ ^(.*)([[:space:]]+\(\[[^]]+\]\([^)]+\)\))$ ]]; then
+              TITLE="${BASH_REMATCH[1]}"
+              SUFFIX="${BASH_REMATCH[2]}"
+            elif [[ "$BODY" =~ ^(.*)([[:space:]]+in[[:space:]]+#[0-9]+)$ ]]; then
+              TITLE="${BASH_REMATCH[1]}"
+              SUFFIX="${BASH_REMATCH[2]}"
+            else
+              TITLE="$BODY"
+            fi
+
+            # 调用翻译 API（Google 非官方端点，免费、无需 key）
+            TRANSLATED=$(curl -s -G "https://translate.googleapis.com/translate_a/single" \
+              --data-urlencode "client=gtx" \
+              --data-urlencode "sl=zh-CN" \
+              --data-urlencode "tl=en" \
+              --data-urlencode "dt=t" \
+              --data-urlencode "q=${TITLE}" \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(''.join(x[0] for x in d[0]))" 2>/dev/null || echo "$TITLE")
+
+            # 翻译失败时退回原文
+            [ -z "$TRANSLATED" ] && TRANSLATED="$TITLE"
+
+            EN_LINES+="${PREFIX}${TRANSLATED}${SUFFIX}"$'\n'
+          done < update_log_zh.txt
+
+          echo -e "$EN_LINES" > update_log_en.txt
+          echo "Translated log:"
+          cat update_log_en.txt
+
+      # ---------- 追加英文版到 Release 描述 ----------
+      - name: Append English Update Log
+        shell: bash
+        run: |
+          set -e
+          if [ -s update_log_en.txt ]; then
+            {
+              echo ""
+              echo "---"
+              echo ""
+              cat update_log_en.txt
+            } >> release_body.txt
+          fi
+
       # ---------- 设置 Node.js 环境 ----------
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -183,8 +261,8 @@ jobs:
           NEW_VERSION: ${{ steps.release_info.outputs.NEW_TAG }}
         shell: bash
         run: |
-          # 1. 提取纯净的日志内容
-          MSG_CONTENT=$(awk '/### Update log:/{flag=1} flag' release_body.txt)
+          # 1. 提取纯净的日志内容（只取中文 Update log 段，排除英文段）
+          MSG_CONTENT=$(awk '/### Update log:/{flag=1} /### Update log \(English\):/{flag=0} flag' release_body.txt)
 
           # 2. 保留 by @作者，只去掉 in 后面的 commit 链接或 PR 编号
           MSG_CONTENT=$(echo "$MSG_CONTENT" | sed -E \
@@ -193,8 +271,6 @@ jobs:
           )
 
           # 3. 构造 Discord 专用的 JSON Payload
-          # Discord 用的是 JSON，并且支持原生 Markdown，不需要复杂的 URL 编码
-          # 这里我们用 Python 安全地生成 JSON，防止换行符破坏 JSON 结构
           JSON_PAYLOAD=$(python3 -c "
           import json, sys
           version = sys.argv[1]
@@ -207,7 +283,6 @@ jobs:
 
           {body}'''
 
-          # 将内容封装进 Discord 要求的 JSON 结构中
           print(json.dumps({
               'content': content,
               'username': 'GitHub Bot',
@@ -223,7 +298,6 @@ jobs:
             -d "$JSON_PAYLOAD")
 
           # 5. 错误检查
-          # Discord 成功时返回 HTTP 204 并且无响应体，失败时会返回错误 JSON
           if [ -z "$RESPONSE" ]; then
             echo "✅ Discord 通知发送成功！"
           else
