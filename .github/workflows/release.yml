@@ -27,6 +27,7 @@ jobs:
 
           # 获取最新 Tag
           LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+
           if [ -z "$LAST_TAG" ]; then
             LAST_TAG="v1.0.0"
             BASE_TAG=""
@@ -37,6 +38,7 @@ jobs:
           # 自动递增 Patch
           VERSION_NUM="${LAST_TAG#v}"
           VERSION_REGEX='^([0-9]+)\.([0-9]+)\.([0-9]+)$'
+
           if [[ ! "$VERSION_NUM" =~ $VERSION_REGEX ]]; then
             echo "错误：Tag 格式不正确：$LAST_TAG"
             exit 1
@@ -65,32 +67,65 @@ jobs:
           # 判断贡献者数量
           UNIQUE_AUTHORS=$(git log "$LOG_RANGE" --pretty=format:"%an" | sort -u || true)
           AUTHOR_COUNT=$(printf '%s\n' "$UNIQUE_AUTHORS" | grep -cve '^$' || true)
+
           SHOW_AUTHOR=false
           if [ "$AUTHOR_COUNT" -ge 2 ]; then
             SHOW_AUTHOR=true
           fi
+
           echo "多个贡献者: $SHOW_AUTHOR ($AUTHOR_COUNT 人)"
 
           # 提取 Commit 日志
+          # 只读取完整 Hash，每行一个，避免短 Hash 分隔读取异常
           COMMITS=""
           PR_REGEX='\(#([0-9]+)\)$'
           PREFIX_REGEX='^([a-zA-Z]+:[[:space:]]*)'
 
-          while IFS= read -r -d '' short_hash &&
-                IFS= read -r -d '' full_hash &&
-                IFS= read -r -d '' author &&
-                IFS= read -r -d '' subject; do
+          while IFS= read -r full_hash; do
 
-            [ -z "$subject" ] && continue
+            [ -z "$full_hash" ] && continue
+
+            # 清理完整 Hash
+            full_hash="${full_hash//$'\r'/}"
+            full_hash="${full_hash//$'\n'/}"
+
+            # 从完整 Hash 自行截取短 Hash
+            short_hash="${full_hash:0:7}"
+
+            # 获取 Commit 作者和标题
+            author=$(git show -s --format='%an' "$full_hash")
+            subject=$(git show -s --format='%s' "$full_hash")
+
+            author="${author//$'\r'/}"
+            author="${author//$'\n'/ }"
+            subject="${subject//$'\r'/}"
+            subject="${subject//$'\n'/ }"
+
+            echo "DEBUG short_hash=[$short_hash]"
+            echo "DEBUG full_hash=[$full_hash]"
+            echo "DEBUG subject=[$subject]"
+
+            # 跳过 Merge Commit
             [[ "$subject" =~ ^(Merge\ pull\ request|Merge\ branch) ]] && continue
 
-            # 正确生成 Markdown Commit 链接，不添加多余反斜杠
+            # 过滤 README 更新
+            [[ "$subject" =~ ^README\.md(:|$) ]] && continue
+            [[ "$subject" =~ ^README_en\.md(:|$) ]] && continue
+
+            # Commit 链接
             COMMIT_LINK="([${short_hash}](https://github.com/${GITHUB_REPOSITORY}/commit/${full_hash}))"
 
+            # 判断是否为 PR Commit
             if [[ "$subject" =~ $PR_REGEX ]]; then
+
               PR_NUM="${BASH_REMATCH[1]}"
               CLEAN_TITLE=$(printf '%s' "$subject" | sed -E 's/ \(#[0-9]+\)$//')
-              PR_AUTHOR=$(gh pr view "$PR_NUM" --json author --jq '.author.login' 2>/dev/null || true)
+
+              PR_AUTHOR=$(gh pr view "$PR_NUM" \
+                --repo "$GITHUB_REPOSITORY" \
+                --json author \
+                --jq '.author.login' 2>/dev/null || true)
+
               if [ -z "$PR_AUTHOR" ] || [ "$PR_AUTHOR" = "null" ]; then
                 PR_AUTHOR="$author"
               fi
@@ -101,41 +136,54 @@ jobs:
               fi
 
               IFS='|' read -ra TITLE_PARTS <<< "$CLEAN_TITLE"
+
               for part in "${TITLE_PARTS[@]}"; do
+
                 part=$(printf '%s' "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
                 [ -z "$part" ] && continue
+
                 if [ -n "$PREFIX" ] && [[ "$part" != "$PREFIX"* ]]; then
                   part="${PREFIX}${part}"
                 fi
+
                 if [ "$SHOW_AUTHOR" = "true" ]; then
                   COMMITS+="- ${part} by @${PR_AUTHOR} in #${PR_NUM}"$'\n'
                 else
                   COMMITS+="- ${part} in #${PR_NUM}"$'\n'
                 fi
+
               done
+
             else
+
               PREFIX=""
               if [[ "$subject" =~ $PREFIX_REGEX ]]; then
                 PREFIX="${BASH_REMATCH[1]}"
               fi
 
               IFS='|' read -ra TITLE_PARTS <<< "$subject"
+
               for part in "${TITLE_PARTS[@]}"; do
+
                 part=$(printf '%s' "$part" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
                 [ -z "$part" ] && continue
+
                 if [ -n "$PREFIX" ] && [[ "$part" != "$PREFIX"* ]]; then
                   part="${PREFIX}${part}"
                 fi
+
                 if [ "$SHOW_AUTHOR" = "true" ]; then
                   COMMITS+="- ${part} by @${author} ${COMMIT_LINK}"$'\n'
                 else
                   COMMITS+="- ${part} ${COMMIT_LINK}"$'\n'
                 fi
+
               done
             fi
+
           done < <(
             git log "$LOG_RANGE" \
-              --pretty=format:'%h%x00%H%x00%an%x00%s%x00' \
+              --format='%H' \
               -- . ':(exclude)README.md' ':(exclude)README_en.md'
           )
 
@@ -177,6 +225,7 @@ jobs:
           fi
 
           EN_LINES=""
+
           AUTHOR_COMMIT_SUFFIX='^(.*)([[:space:]]+by[[:space:]]+@[^[:space:]]+[[:space:]]+\(\[[^]]+\]\([^)]+\)\))$'
           AUTHOR_PR_SUFFIX='^(.*)([[:space:]]+by[[:space:]]+@[^[:space:]]+[[:space:]]+in[[:space:]]+#[0-9]+)$'
           COMMIT_SUFFIX='^(.*)([[:space:]]+\(\[[^]]+\]\([^)]+\)\))$'
@@ -184,6 +233,7 @@ jobs:
           PREFIX_REGEX='^(-[[:space:]]+)(.*)$'
 
           while IFS= read -r line; do
+
             [ -z "$line" ] && continue
 
             PREFIX=""
@@ -224,7 +274,9 @@ jobs:
             )
 
             [ -n "$TRANSLATED" ] || TRANSLATED="$TITLE"
+
             EN_LINES+="${PREFIX}${TRANSLATED}${SUFFIX}"$'\n'
+
           done < update_log_zh.txt
 
           printf '%s' "$EN_LINES" > update_log_en.txt
@@ -235,12 +287,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           if [ -s update_log_en.txt ]; then
             {
               echo ""
               echo "---"
               echo ""
-              echo "### Update log (English):"
+              echo "EN (Google Translate)"
               echo ""
               cat update_log_en.txt
             } >> release_body.txt
@@ -265,14 +318,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           if [ ! -d dist ]; then
             echo "错误：dist 目录不存在！"
             exit 1
           fi
+
           if ! find dist -maxdepth 1 -type f -name '*.zip' -print -quit | grep -q .; then
             echo "错误：没有找到 ZIP 压缩包！"
             exit 1
           fi
+
           ls -lh dist/*.zip
 
       # ---------- 创建 GitHub Release ----------
@@ -303,12 +359,7 @@ jobs:
             exit 0
           fi
 
-          # 提取中文更新日志
-          MSG_CONTENT=$(awk '
-            /^### Update log:$/ { flag=1; next }
-            /^### Update log \(English\):$/ { flag=0 }
-            flag { print }
-          ' release_body.txt)
+          MSG_CONTENT=$(awk '/### Update log:/{flag=1} flag' release_body.txt)
 
           # 去除 Commit 链接和 PR 编号，保留作者信息
           MSG_CONTENT=$(printf '%s\n' "$MSG_CONTENT" | sed -E \
@@ -340,12 +391,19 @@ jobs:
           }, ensure_ascii=False))
           ' "$NEW_VERSION" "$MSG_CONTENT")
 
+          # 处理 Webhook URL 是否已有查询参数
+          if [[ "$DISCORD_WEBHOOK_URL" == *\?* ]]; then
+            WEBHOOK_URL="${DISCORD_WEBHOOK_URL}&wait=true"
+          else
+            WEBHOOK_URL="${DISCORD_WEBHOOK_URL}?wait=true"
+          fi
+
           # 发送 Discord
           HTTP_CODE=$(curl -sS \
             --max-time 30 \
             -o discord_response.txt \
             -w "%{http_code}" \
-            -X POST "$DISCORD_WEBHOOK_URL?wait=true" \
+            -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -d "$JSON_PAYLOAD")
 
